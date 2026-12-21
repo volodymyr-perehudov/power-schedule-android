@@ -23,12 +23,22 @@ object Fetcher {
     /**
      * Fetches the schedules and saves the result. A background run (manual = false)
      * also posts notifications and retries a failed network request; a manual run returns
-     * what to tell the user instead.
+     * what to tell the user instead. Only the main address is checked in the background;
+     * the extra one is view only and is fetched manually.
      */
-    fun run(context: Context, manual: Boolean): ManualResult? {
+    fun run(context: Context, manual: Boolean, locationId: String = MAIN_LOCATION_ID): ManualResult? {
+        require(manual || locationId == MAIN_LOCATION_ID) { "Only the main address is checked in the background" }
         val appContext = context.applicationContext
         val store = Store(appContext)
         val config = store.loadConfig()
+        val location = store.loadLocation(locationId)
+        if (location == null) {
+            // Nothing to check until the user enters an address; this is not a failed check.
+            if (!manual) return null
+            val result = ManualResult(ManualKind.ERROR, "Set the address in Settings first", System.currentTimeMillis(), emptyMap())
+            synchronized(lock) { store.saveState(store.loadState(locationId).copy(manual = result), locationId) }
+            return result
+        }
         val today = LocalDate.now(KYIV)
 
         // The network part runs outside the lock, so a retry pause never blocks a manual fetch.
@@ -39,29 +49,30 @@ object Fetcher {
                 Log.w(TAG, "Network error, retrying in ${delay / 1000} s: $error")
             },
         ) {
-            parseSchedules(ToeApi.fetch(config, today), config.group)
+            parseSchedules(ToeApi.fetch(location, today), location.group)
         }
-        return synchronized(lock) { save(appContext, store, config, today, fetched, manual) }
+        return synchronized(lock) { save(appContext, store, config, location, today, fetched, manual) }
     }
 
     private fun save(
         appContext: Context,
         store: Store,
         config: AppConfig,
+        location: Location,
         today: LocalDate,
         fetched: Result<Map<String, DaySchedule>>,
         manual: Boolean,
     ): ManualResult? {
-        val state = store.loadState()
+        val state = store.loadState(location.id)
         val now = System.currentTimeMillis()
-        val applied = fetched.getOrNull()?.let { Refresh.success(state, it, config.group, today, now) }
+        val applied = fetched.getOrNull()?.let { Refresh.success(state, it, location.group, today, now) }
 
         var next: AppState
         var manualResult: ManualResult? = null
         var failureMessage: String? = null
         if (applied != null) {
             next = applied.state
-            if (manual) manualResult = manualResultForSuccess(applied, config.group, now)
+            if (manual) manualResult = manualResultForSuccess(applied, location.group, now)
         } else {
             val message = describe(fetched.exceptionOrNull())
             failureMessage = message
@@ -70,11 +81,12 @@ object Fetcher {
         }
         if (manualResult != null) next = next.copy(manual = manualResult)
         if (!manual) next = next.copy(lastAutoMillis = now, lastAutoError = failureMessage)
-        next = dropStaleReminders(appContext, next)
+        // Reminders belong to the main address only.
+        if (location.isMain) next = dropStaleReminders(appContext, next)
         if (!manual) next = notifyIfNeeded(appContext, config, state, applied, next)
         if (!manual) next = remindIfNeeded(appContext, config, next)
 
-        store.saveState(next)
+        store.saveState(next, location.id)
         return manualResult
     }
 
