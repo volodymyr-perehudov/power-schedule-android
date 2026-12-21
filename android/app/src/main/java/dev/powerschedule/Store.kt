@@ -8,7 +8,6 @@ class Store(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadConfig(): AppConfig = AppConfig(
-        group = prefs.getString(KEY_GROUP, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_GROUP,
         autoEnabled = prefs.getBoolean(KEY_AUTO_ENABLED, true),
         intervalMinutes = prefs.getInt(KEY_INTERVAL, DEFAULT_INTERVAL_MINUTES)
             .coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES),
@@ -30,7 +29,8 @@ class Store(context: Context) {
 
     fun saveConfig(config: AppConfig) {
         prefs.edit()
-            .putString(KEY_GROUP, config.group)
+            // The group setting is gone: the address now decides the group.
+            .remove(KEY_LEGACY_GROUP)
             .putBoolean(KEY_AUTO_ENABLED, config.autoEnabled)
             .putInt(KEY_INTERVAL, config.intervalMinutes)
             .putString(KEY_ACTIVE_START, config.activeStart)
@@ -43,15 +43,38 @@ class Store(context: Context) {
             .commit()
     }
 
-    fun loadState(): AppState = appStateFromJson(prefs.getString(KEY_STATE, null))
+    fun loadState(locationId: String = MAIN_LOCATION_ID): AppState =
+        appStateFromJson(prefs.getString(stateKey(locationId), null))
 
-    fun saveState(state: AppState) {
-        prefs.edit().putString(KEY_STATE, state.toJson()).commit()
+    fun saveState(state: AppState, locationId: String = MAIN_LOCATION_ID) {
+        prefs.edit().putString(stateKey(locationId), state.toJson()).commit()
     }
+
+    /** The address in a slot, or null when the user has not set one. */
+    fun loadLocation(locationId: String): Location? =
+        Location.fromJson(prefs.getString(locationKey(locationId), null))?.takeIf { it.id == locationId }
+
+    /**
+     * Saves or clears ([location] = null) an address. A different address has a different
+     * schedule, so the saved one of that slot is dropped too.
+     */
+    fun saveLocation(locationId: String, location: Location?) {
+        val previous = loadLocation(locationId)
+        val editor = prefs.edit()
+        if (location == null) editor.remove(locationKey(locationId)) else editor.putString(locationKey(locationId), location.toJson())
+        if (previous != location) editor.remove(stateKey(locationId))
+        editor.commit()
+    }
+
+    /** The main address keeps the original key. */
+    private fun stateKey(locationId: String): String =
+        if (locationId == MAIN_LOCATION_ID) KEY_STATE else "${KEY_STATE}_$locationId"
+
+    private fun locationKey(locationId: String): String = "location_$locationId"
 
     private companion object {
         const val PREFS_NAME = "power_schedule"
-        const val KEY_GROUP = "group"
+        const val KEY_LEGACY_GROUP = "group"
         const val KEY_AUTO_ENABLED = "auto_enabled"
         const val KEY_INTERVAL = "interval_minutes"
         const val KEY_ACTIVE_START = "active_start"

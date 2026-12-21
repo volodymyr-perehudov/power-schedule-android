@@ -20,6 +20,7 @@ import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StrikethroughSpan
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -52,6 +53,19 @@ class MainActivity : Activity() {
     }
     private var updatingUi = false
 
+    /** The address slot whose schedule is shown; only the main one is checked in the background. */
+    private var selectedId: String = MAIN_LOCATION_ID
+    private var fetching = false
+    private var savingAddresses = false
+    private lateinit var tabsRow: LinearLayout
+    private lateinit var tabButtons: Map<String, Button>
+    private lateinit var locationView: TextView
+    private lateinit var mainStreetInput: EditText
+    private lateinit var mainBuildingInput: EditText
+    private lateinit var extraStreetInput: EditText
+    private lateinit var extraBuildingInput: EditText
+    private lateinit var saveAddressesButton: Button
+
     private lateinit var fetchButton: Button
     private lateinit var statusView: TextView
     private lateinit var autoSummaryView: TextView
@@ -67,7 +81,6 @@ class MainActivity : Activity() {
     private lateinit var fastEndIntervalInput: EditText
     private lateinit var startInput: EditText
     private lateinit var endInput: EditText
-    private lateinit var groupInput: EditText
     private lateinit var permissionsView: TextView
     private lateinit var notificationsButton: Button
     private lateinit var batteryButton: Button
@@ -126,8 +139,15 @@ class MainActivity : Activity() {
             textSize = 22f
         }, 0)
 
+        column.addWithMargin(buildTabs(), 12)
+        locationView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor(GREY))
+        }
+        column.addWithMargin(locationView, 6)
+
         scheduleView = TextView(this).apply { textSize = 16f }
-        column.addWithMargin(scheduleView, 16)
+        column.addWithMargin(scheduleView, 12)
 
         fetchButton = Button(this).apply {
             text = FETCH_LABEL
@@ -150,6 +170,7 @@ class MainActivity : Activity() {
         column.addWithMargin(nextAutoView, 2)
 
         column.addWithMargin(heading("Settings"), 32)
+        buildAddressBlock(column)
         autoSwitch = Switch(this).apply {
             text = "Auto check"
             val checked = intArrayOf(android.R.attr.state_checked)
@@ -190,7 +211,6 @@ class MainActivity : Activity() {
         )
         startInput = hours.first
         endInput = hours.second
-        groupInput = addInput(column, "Group (subqueue), e.g. 1.2")
         column.addWithMargin(Button(this).apply {
             text = "Save settings"
             setOnClickListener { saveSettings() }
@@ -230,6 +250,71 @@ class MainActivity : Activity() {
         column.addWithMargin(fullScreenButton, 4)
 
         return ScrollView(this).apply { addView(column) }
+    }
+
+    /** One button per address slot, side by side; shown only when the extra address is set. */
+    private fun buildTabs(): View {
+        tabsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val buttons = LinkedHashMap<String, Button>()
+        listOf(MAIN_LOCATION_ID, EXTRA_LOCATION_ID).forEachIndexed { index, id ->
+            val button = Button(this).apply {
+                isAllCaps = false
+                setOnClickListener { selectLocation(id) }
+            }
+            val params = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (index > 0) params.marginStart = dp(8)
+            tabsRow.addView(button, params)
+            buttons[id] = button
+        }
+        tabButtons = buttons
+        return tabsRow
+    }
+
+    /** A bordered block with the main and the extra address (street and building each). */
+    private fun buildAddressBlock(column: LinearLayout) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor(BLOCK_BORDER))
+            }
+        }
+        card.addView(subheading("Addresses (Ternopil)"))
+        val main = addressRow(card, "Main address: checks, notifications, reminders")
+        mainStreetInput = main.first
+        mainBuildingInput = main.second
+        val extra = addressRow(card, "Second address: view only (optional)")
+        extraStreetInput = extra.first
+        extraBuildingInput = extra.second
+        card.addWithMargin(TextView(this).apply {
+            text = "Kept on this phone only. The group is found automatically. " +
+                "Leave the second address empty to hide its tab."
+            textSize = 11f
+        }, 6)
+        saveAddressesButton = Button(this).apply {
+            text = SAVE_ADDRESSES_LABEL
+            setOnClickListener { saveAddresses() }
+        }
+        card.addWithMargin(saveAddressesButton, 8)
+        column.addWithMargin(card, 12)
+    }
+
+    private fun addressRow(card: LinearLayout, title: String): Pair<EditText, EditText> {
+        card.addWithMargin(TextView(this).apply {
+            text = title
+            textSize = 13f
+        }, 10)
+        val (streetColumn, streetInput) = labeledInput("Street", numeric = false)
+        val (buildingColumn, buildingInput) = labeledInput("Building", numeric = false)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(
+            streetColumn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f).apply { marginEnd = dp(12) },
+        )
+        row.addView(buildingColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addWithMargin(row, 4)
+        return streetInput to buildingInput
     }
 
     private fun heading(label: String): TextView = TextView(this).apply {
@@ -336,7 +421,67 @@ class MainActivity : Activity() {
         fastEndIntervalInput.setText(config.fastEndInterval.toString())
         startInput.setText(config.activeStart)
         endInput.setText(config.activeEnd)
-        groupInput.setText(config.group)
+        loadAddressesIntoInputs()
+    }
+
+    private fun loadAddressesIntoInputs() {
+        val main = store.loadLocation(MAIN_LOCATION_ID)
+        val extra = store.loadLocation(EXTRA_LOCATION_ID)
+        mainStreetInput.setText(main?.let { displayStreet(it.streetName) }.orEmpty())
+        mainBuildingInput.setText(main?.building.orEmpty())
+        extraStreetInput.setText(extra?.let { displayStreet(it.streetName) }.orEmpty())
+        extraBuildingInput.setText(extra?.building.orEmpty())
+    }
+
+    /** Looks both addresses up in the API catalog and saves them if all is found. */
+    private fun saveAddresses() {
+        if (savingAddresses) return
+        val mainStreet = mainStreetInput.text.toString().trim()
+        val mainBuilding = mainBuildingInput.text.toString().trim()
+        val extraStreet = extraStreetInput.text.toString().trim()
+        val extraBuilding = extraBuildingInput.text.toString().trim()
+        if (mainStreet.isEmpty() || mainBuilding.isEmpty()) {
+            toast("Enter the street and building of the main address")
+            return
+        }
+        if (extraStreet.isEmpty() != extraBuilding.isEmpty()) {
+            toast("Enter both street and building of the second address, or leave both empty")
+            return
+        }
+        savingAddresses = true
+        saveAddressesButton.isEnabled = false
+        saveAddressesButton.text = "Looking up..."
+        val appContext = applicationContext
+        executor.execute {
+            val outcome = runCatching {
+                val main = AddressResolver.resolve(MAIN_LOCATION_ID, mainStreet, mainBuilding)
+                val extra = if (extraStreet.isEmpty()) null else AddressResolver.resolve(EXTRA_LOCATION_ID, extraStreet, extraBuilding)
+                val appStore = Store(appContext)
+                appStore.saveLocation(MAIN_LOCATION_ID, main)
+                appStore.saveLocation(EXTRA_LOCATION_ID, extra)
+                listOfNotNull(main, extra)
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                savingAddresses = false
+                saveAddressesButton.isEnabled = true
+                saveAddressesButton.text = SAVE_ADDRESSES_LABEL
+                outcome.onSuccess { saved ->
+                    if (store.loadLocation(selectedId) == null) selectedId = MAIN_LOCATION_ID
+                    Scheduler.scheduleNext(this)
+                    loadAddressesIntoInputs()
+                    render()
+                    toast("Saved: " + saved.joinToString("; ") { it.title })
+                }.onFailure { error ->
+                    Log.w("MainActivity", "Address lookup failed", error)
+                    val message = when (error) {
+                        is AddressException, is ApiException -> error.message
+                        else -> "Network error, try again"
+                    }
+                    toast(message ?: "Address lookup failed")
+                }
+            }
+        }
     }
 
     /** The Auto check switch takes effect at once; the other settings need "Save settings". */
@@ -347,16 +492,11 @@ class MainActivity : Activity() {
     }
 
     private fun saveSettings() {
-        val group = groupInput.text.toString().trim()
         val interval = intervalInput.text.toString().trim().toIntOrNull()
         val reminder = reminderInput.text.toString().trim().toIntOrNull()
         val start = startInput.text.toString().trim()
         val end = endInput.text.toString().trim()
 
-        if (group.isEmpty()) {
-            toast("Group must not be empty")
-            return
-        }
         if (interval == null || interval !in MIN_INTERVAL_MINUTES..MAX_INTERVAL_MINUTES) {
             toast("Interval must be between $MIN_INTERVAL_MINUTES and $MAX_INTERVAL_MINUTES minutes")
             return
@@ -377,10 +517,8 @@ class MainActivity : Activity() {
             return
         }
 
-        val previous = store.loadConfig()
         store.saveConfig(
             AppConfig(
-                group = group,
                 autoEnabled = autoSwitch.isChecked,
                 intervalMinutes = interval,
                 activeStart = startMinute?.let { formatMinutes(it) } ?: "",
@@ -392,8 +530,6 @@ class MainActivity : Activity() {
                 fastEndInterval = fastEndInterval,
             ),
         )
-        // Another group has a different schedule, so the saved one no longer applies.
-        if (group != previous.group) store.saveState(AppState())
         Scheduler.scheduleNext(this)
         loadSettingsIntoInputs()
         render()
@@ -442,14 +578,34 @@ class MainActivity : Activity() {
         return value
     }
 
+    /** Shows another address; the view-only one is fetched at once if its data is old. */
+    private fun selectLocation(id: String) {
+        if (id == selectedId) return
+        selectedId = id
+        render()
+        if (id != MAIN_LOCATION_ID && store.loadLocation(id) != null) {
+            val lastSuccess = store.loadState(id).lastSuccessMillis
+            if (System.currentTimeMillis() - lastSuccess > STALE_VIEW_MS) fetch()
+        }
+    }
+
     private fun fetch() {
+        if (fetching) return
+        fetching = true
         fetchButton.isEnabled = false
         fetchButton.text = "Fetching..."
         val appContext = applicationContext
+        val locationId = selectedId
         executor.execute {
-            Fetcher.run(appContext, manual = true)
+            try {
+                Fetcher.run(appContext, manual = true, locationId = locationId)
+            } catch (e: Exception) {
+                // Fetcher reports API and network errors itself; this only guards the UI.
+                Log.e("MainActivity", "Fetch failed", e)
+            }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
+                fetching = false
                 fetchButton.isEnabled = true
                 fetchButton.text = FETCH_LABEL
                 render()
@@ -496,8 +652,18 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- rendering
 
     private fun render() {
-        val state = store.loadState()
+        val extra = store.loadLocation(EXTRA_LOCATION_ID)
+        if (extra == null) selectedId = MAIN_LOCATION_ID
+        val location = store.loadLocation(selectedId)
+        val state = store.loadState(selectedId)
         val config = store.loadConfig()
+        val isDefault = selectedId == MAIN_LOCATION_ID
+        renderTabs(store.loadLocation(MAIN_LOCATION_ID), extra)
+        locationView.text = when {
+            location == null -> "No address yet. Enter it under Settings below."
+            isDefault -> "${location.title}. Checked in the background."
+            else -> "${location.title}. View only: no background checks or notifications."
+        }
         val today = LocalDate.now(KYIV).toString()
         val days = state.days.filterKeys { it >= today }
         val marks = state.manual?.marks ?: emptyMap()
@@ -509,16 +675,32 @@ class MainActivity : Activity() {
             withMarkStyles(rendered.text, rendered.pastRanges)
         }
 
-        statusView.text = listOf(manualFetchLine(state), autoFetchLine(state)).joinToString("\n")
+        statusView.text = if (isDefault) {
+            listOf(manualFetchLine(state), autoFetchLine(state)).joinToString("\n")
+        } else {
+            manualFetchLine(state)
+        }
         autoSummaryView.text = autoCheckSummary(config)
         autoSummaryView.setTextColor(Color.parseColor(if (config.autoEnabled) GREEN else GREY))
-        val nextAuto = nextAutoCheckLine(state, config)
+        autoSummaryView.visibility = if (isDefault) View.VISIBLE else View.GONE
+        val nextAuto = if (isDefault) nextAutoCheckLine(state, config) else null
         nextAutoView.text = nextAuto.orEmpty()
         nextAutoView.setTextColor(Color.parseColor(GREEN))
         nextAutoView.visibility = if (nextAuto == null) View.GONE else View.VISIBLE
 
         renderBanner(state.manual)
         renderPermissions()
+    }
+
+    private fun renderTabs(main: Location?, extra: Location?) {
+        tabsRow.visibility = if (extra == null) View.GONE else View.VISIBLE
+        tabButtons[MAIN_LOCATION_ID]?.text = main?.label ?: "Main"
+        tabButtons[EXTRA_LOCATION_ID]?.text = extra?.label ?: "Second"
+        for ((id, button) in tabButtons) {
+            val active = id == selectedId
+            button.backgroundTintList = ColorStateList.valueOf(Color.parseColor(if (active) GREEN_TRACK else GREY_TRACK))
+            button.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#C8C8C8"))
+        }
     }
 
     private fun manualFetchLine(state: AppState): String {
@@ -633,8 +815,11 @@ class MainActivity : Activity() {
 
     private companion object {
         const val FETCH_LABEL = "Fetch now"
+        const val SAVE_ADDRESSES_LABEL = "Save addresses"
         const val REQUEST_NOTIFICATIONS = 1
         const val REFRESH_MS = 5_000L
+        /** The view-only address is fetched again on opening its tab when its data is older than this. */
+        const val STALE_VIEW_MS = 10 * 60_000L
         const val GREEN = "#3FAE4A"
         const val GREY = "#9E9E9E"
         const val GREEN_TRACK = "#2E6B36"
